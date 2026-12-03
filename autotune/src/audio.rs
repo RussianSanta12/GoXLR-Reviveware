@@ -27,6 +27,13 @@ pub fn load_wav(path: &Path) -> Result<Audio> {
     let mut reader = hound::WavReader::open(path)
         .with_context(|| format!("could not open {}", path.display()))?;
     let spec = reader.spec();
+    if !(8_000..=384_000).contains(&spec.sample_rate) {
+        bail!(
+            "{} has a sample rate of {} Hz; expected 8000 Hz or more",
+            path.display(),
+            spec.sample_rate
+        );
+    }
     let channels = spec.channels.max(1) as usize;
 
     let interleaved: Vec<f32> = match spec.sample_format {
@@ -203,5 +210,26 @@ mod tests {
         assert!((loaded.samples[0] - 0.25).abs() < 1e-4);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unrealistic_sample_rates() {
+        let path = std::env::temp_dir().join(format!("autotune-rate-{}.wav", std::process::id()));
+        save_wav(
+            &path,
+            &Audio {
+                samples: vec![0.0; 5000],
+                rate: 100,
+            },
+        )
+        .unwrap();
+        let err = load_wav(&path).unwrap_err().to_string();
+        assert!(err.contains("sample rate"), "{err}");
+        std::fs::remove_file(&path).ok();
     }
 }

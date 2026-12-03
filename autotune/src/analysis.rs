@@ -18,6 +18,9 @@ pub struct NoiseProfile {
     pub p90_db: f32,
     /// Mains hum frequency if a strong 50 or 60 Hz tone was found.
     pub hum_hz: Option<f32>,
+    /// Average spectrum of the background, as power per FFT bin.
+    #[serde(skip)]
+    pub spectrum: Spectrum,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,6 +109,7 @@ pub fn analyse_noise(audio: &Audio) -> Result<NoiseProfile> {
         median_db: percentile(&levels, 50.0),
         p90_db: percentile(&levels, 90.0),
         hum_hz: detect_hum(&spectrum),
+        spectrum,
     })
 }
 
@@ -202,6 +206,10 @@ fn detect_hum(spectrum: &Spectrum) -> Option<f32> {
     // Median level between 20 and 300 Hz as the reference.
     let lo = (20.0 / spectrum.bin_hz) as usize;
     let hi = ((300.0 / spectrum.bin_hz) as usize).min(spectrum.power.len() - 1);
+    // Need a few reference bins and room around 60 Hz; very low sample rates can't do this.
+    if hi < lo + 4 || (61.0 / spectrum.bin_hz) as usize + 2 >= spectrum.power.len() {
+        return None;
+    }
     let reference: Vec<f32> = spectrum.power[lo..=hi].iter().map(|&p| to_db(p)).collect();
     let median = percentile(&reference, 50.0);
 

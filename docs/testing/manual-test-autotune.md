@@ -38,7 +38,7 @@ cargo build --release
 .\target\release\goxlr-autotune.exe init-config
 notepad autotune.toml
 ```
-- [ ] Set `device = "Chat Mic"`. If you have a GoXLR **Mini**, set `model = "mini"`. Save and close.
+- [ ] Find the line `# device = "Chat Mic"` and delete the `#` at the start. If you have a GoXLR **Mini**, change `model = "full"` to `model = "mini"`. Save and close.
 
 ## 5. Make the recording "raw"
 In the GoXLR app, on the Mic page:

@@ -48,12 +48,12 @@ Other commands:
 
 ## Configure (`autotune.toml`)
 
-`init-config` writes this file with every default. Delete any line to go back to its default.
+`init-config` writes this file with every default and a comment on each line. Delete any line to go back to its default. Main settings:
 
 ```toml
 # Part of the recording device name, from `goxlr-autotune devices`.
-# "Chat Mic" picks the GoXLR's Chat Mic channel. Leave it out to use the Windows default.
-device = "Chat Mic"
+# Remove the # to record the GoXLR's Chat Mic channel; while commented, the Windows default is used.
+# device = "Chat Mic"
 noise_seconds = 5.0      # 1–60
 voice_seconds = 20.0     # 5–120
 model = "full"           # "full" (10-band EQ) or "mini" (6-band EQ)
@@ -96,3 +96,12 @@ compressor or EQ is on while recording, the tool measures the already-processed 
 - Levels are measured on the recording device. Changing the mic gain afterwards shifts them, so re-run it
   after any gain change.
 - It assumes the default EQ band frequencies.
+
+## All command options
+
+Run `goxlr-autotune <command> --help` for the full list. The useful ones:
+- `--config <file>`: use a different config file. This works with every command.
+- `init-config --force`: overwrite an existing config file.
+- `record --out-dir <folder>` and `calibrate --out-dir <folder>`: where the recordings go.
+- `analyse --noise <wav> --voice <wav> --model full|mini --out <json>`: analyse other recordings.
+- `apply --settings <json> --serial <serial> [--yes]`: dry run by default.

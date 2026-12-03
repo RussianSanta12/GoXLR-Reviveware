@@ -4,6 +4,43 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// The commented file written by `init-config`. Every value is the default.
+pub const DEFAULT_CONFIG_FILE: &str = r#"# GoXLR Autotune settings. Delete any line to go back to its default.
+
+# Part of the recording device name, from `goxlr-autotune devices`.
+# Remove the # below to record the GoXLR's Chat Mic channel; while it stays commented,
+# the Windows default recording device is used.
+# device = "Chat Mic"
+
+noise_seconds = 5.0      # 1-60: silence recorded to measure background noise
+voice_seconds = 20.0     # 5-120: reading-aloud recorded to measure your voice
+model = "full"           # "full" (10-band EQ) or "mini" (6-band EQ)
+daemon_url = "http://localhost:14564"   # GoXLR Utility address, used by `apply` only
+
+[gate]
+margin_db = 6.0          # how far above background noise the gate opens
+min_speech_gap_db = 6.0  # warn when quiet speech is closer than this to the noise
+
+[compressor]
+target_level_db = -18.0  # typical speaking level to aim for (dBFS)
+peak_ceiling_db = -3.0   # keep loud speech below this (dBFS)
+
+[eq]
+strength = 0.5           # 0 = no EQ changes, 1 = fully match the target curve
+max_boost_db = 6.0       # 0-9
+max_cut_db = 9.0         # 0-9
+# Target tone as [frequency Hz, dB relative to 1 kHz]. Raise the 2k/4k points for a
+# brighter voice, or the 125/250 points for a warmer one.
+target_curve = [
+  [31.0, -30.0], [63.0, -20.0], [125.0, -8.0], [250.0, -2.0], [500.0, 0.0],
+  [1000.0, 0.0], [2000.0, -4.0], [4000.0, -8.0], [8000.0, -13.0], [16000.0, -24.0],
+]
+
+[deesser]
+sensitivity = 1.0        # 0 turns the de-esser suggestion off; 1.5 is more aggressive
+max_percent = 70         # upper limit (percent)
+"#;
+
 /// Which GoXLR model the suggestions are for. The Mini has a 6-band EQ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -205,6 +242,13 @@ mod tests {
         let parsed: Config = toml::from_str(&config.to_toml()).unwrap();
         parsed.validate().unwrap();
         assert_eq!(parsed.model, Model::Full);
+    }
+
+    #[test]
+    fn template_file_matches_defaults() {
+        let parsed: Config = toml::from_str(DEFAULT_CONFIG_FILE).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.to_toml(), Config::default().to_toml());
     }
 
     #[test]

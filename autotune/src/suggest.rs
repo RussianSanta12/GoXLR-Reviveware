@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 pub const FULL_EQ_BANDS: [f32; 10] = [
     31.0, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
+/// A band must be this far above the background noise to count as voice (dB).
+const NOISE_MARGIN_DB: f32 = 10.0;
+
 pub const MINI_EQ_BANDS: [f32; 6] = [90.0, 250.0, 500.0, 1000.0, 3000.0, 8000.0];
 
 /// Gate attack/release times the GoXLR supports (ms).
@@ -181,7 +184,13 @@ pub fn suggest(noise: &NoiseProfile, voice: &VoiceProfile, config: &Config) -> S
                         (target_at(&config.eq.target_curve, hz) - measured) * config.eq.strength;
                     // Never boost below the voice: that only adds rumble and noise.
                     let below_voice = voice.pitch_hz.map(|p| hz < p * 0.8).unwrap_or(hz < 80.0);
-                    if below_voice {
+                    // Never boost a band where the voice is barely above the background:
+                    // that would mostly turn up hiss.
+                    let mostly_noise = noise
+                        .spectrum
+                        .octave_db(hz)
+                        .is_some_and(|n| level < n + NOISE_MARGIN_DB);
+                    if below_voice || mostly_noise {
                         gain = gain.min(0.0);
                     }
                     gain.clamp(-config.eq.max_cut_db, config.eq.max_boost_db)
@@ -196,10 +205,29 @@ pub fn suggest(noise: &NoiseProfile, voice: &VoiceProfile, config: &Config) -> S
         .collect();
 
     // --- De-esser -------------------------------------------------------------------------
-    let deesser_percent = match voice.sibilance_db {
+    // Only trust the sibilance measure when both bands clearly contain voice, not background.
+    let voice_in_band = |lo: f32, hi: f32| match (
+        voice.spectrum.band_db(lo, hi),
+        noise.spectrum.band_db(lo, hi),
+    ) {
+        (Some(v), Some(n)) => v >= n + NOISE_MARGIN_DB,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let sibilance = voice
+        .sibilance_db
+        .filter(|_| voice_in_band(1000.0, 4000.0) && voice_in_band(5000.0, 9000.0));
+    let deesser_percent = match sibilance {
         Some(s) => ((s + 25.0) * 3.0 * config.deesser.sensitivity)
             .clamp(0.0, config.deesser.max_percent as f32)
             .round() as u8,
+        None if voice.sibilance_db.is_some() => {
+            notes.push(
+                "Couldn't separate your \"s\" sounds from the background noise; de-esser left off."
+                    .into(),
+            );
+            0
+        }
         None => {
             notes.push(
                 "Recording sample rate is too low to judge sibilance; de-esser left off.".into(),
@@ -362,6 +390,7 @@ mod tests {
             median_db: -5.0,
             p90_db: -1.0,
             hum_hz: Some(50.0),
+            spectrum: Spectrum::default(),
         };
         let spectrum = Spectrum {
             power: (0..2049)
@@ -398,5 +427,39 @@ mod tests {
         assert_eq!(target_at(&curve, 50.0), 0.0);
         assert_eq!(target_at(&curve, 2000.0), -10.0);
         assert!((target_at(&curve, 316.2) + 5.0).abs() < 0.1);
+    }
+}
+
+#[cfg(test)]
+mod noise_band_tests {
+    use super::*;
+    use crate::analysis::tests::*;
+    use crate::analysis::{analyse_noise, analyse_voice};
+    use crate::audio::Audio;
+
+    #[test]
+    fn bands_with_only_noise_are_never_boosted() {
+        // The synthetic voice has nothing above ~1 kHz, so the top bands only hold noise.
+        let rate = 48_000;
+        let bg = noise(rate, 10.0, -65.0, 9);
+        let n = analyse_noise(&Audio {
+            samples: bg[..rate as usize * 3].to_vec(),
+            rate,
+        })
+        .unwrap();
+        let v = analyse_voice(
+            &Audio {
+                samples: mix(&speechlike(rate, 10.0, 120.0, -20.0), &bg),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        let s = suggest(&n, &v, &Config::default());
+        for band in s.eq.iter().filter(|b| b.freq_hz >= 4000.0) {
+            assert!(band.gain_db <= 0, "{band:?}");
+        }
+        // And the de-esser isn't triggered by background hiss.
+        assert_eq!(s.deesser_percent, 0);
     }
 }

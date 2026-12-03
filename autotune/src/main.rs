@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use goxlr_autotune::{
     READING_SCRIPT, analysis, apply, audio, config::Config, config::Model, suggest,
@@ -27,6 +27,7 @@ struct Cli {
 enum Command {
     /// Write a config file with all the defaults, ready to edit.
     InitConfig {
+        /// Overwrite the config file if it already exists.
         #[arg(long)]
         force: bool,
     },
@@ -34,13 +35,16 @@ enum Command {
     Devices,
     /// Record background noise and your voice into a folder (noise.wav, voice.wav).
     Record {
+        /// Folder to save noise.wav and voice.wav in.
         #[arg(long, default_value = "calibration")]
         out_dir: PathBuf,
     },
     /// Analyse recordings and print suggested settings. Changes nothing on the device.
     Analyse {
+        /// Recording of the room with nobody speaking.
         #[arg(long, default_value = "calibration/noise.wav")]
         noise: PathBuf,
+        /// Recording of you reading the script.
         #[arg(long, default_value = "calibration/voice.wav")]
         voice: PathBuf,
         /// Override the model from the config file.
@@ -52,11 +56,13 @@ enum Command {
     },
     /// Record, then analyse (the two steps above in one go).
     Calibrate {
+        /// Folder to save the recordings and suggestion.json in.
         #[arg(long, default_value = "calibration")]
         out_dir: PathBuf,
     },
     /// Send a saved suggestion to the GoXLR Utility. Without --yes it only prints what it would send.
     Apply {
+        /// Suggestion file saved by `analyse` or `calibrate`.
         #[arg(long, default_value = "calibration/suggestion.json")]
         settings: PathBuf,
         /// Serial number of the GoXLR (shown in the GoXLR Utility).
@@ -85,7 +91,7 @@ fn run() -> Result<()> {
                     cli.config.display()
                 );
             }
-            std::fs::write(&cli.config, Config::default().to_toml())?;
+            std::fs::write(&cli.config, goxlr_autotune::config::DEFAULT_CONFIG_FILE)?;
             println!("Wrote {}", cli.config.display());
         }
         Command::Devices => {
@@ -125,14 +131,19 @@ fn run() -> Result<()> {
             yes,
         } => {
             let config = Config::load(&cli.config)?;
-            let text = std::fs::read_to_string(&settings)?;
-            let suggestion: suggest::Suggestion = serde_json::from_str(&text)?;
+            let text = std::fs::read_to_string(&settings)
+                .with_context(|| format!("could not read {}", settings.display()))?;
+            let suggestion: suggest::Suggestion =
+                serde_json::from_str(&text).with_context(|| {
+                    format!("{} is not a valid suggestion file", settings.display())
+                })?;
+            let requests = apply::to_requests(&serial, &suggestion)?;
             if !yes {
                 println!(
                     "Dry run: these requests would be sent to {}/api/command:",
                     config.daemon_url
                 );
-                for request in apply::to_requests(&serial, &suggestion)? {
+                for request in requests {
                     println!("  {request}");
                 }
                 println!("\nNothing was sent. Re-run with --yes to apply (GoXLR Utility only).");
@@ -181,10 +192,17 @@ fn record(config: &Config, out_dir: &Path) -> Result<()> {
 fn analyse(config: &Config, noise_path: &Path, voice_path: &Path, out: &Path) -> Result<()> {
     let noise_audio = audio::load_wav(noise_path)?;
     let voice_audio = audio::load_wav(voice_path)?;
-    if voice_audio.seconds() < 3.0 {
+    if voice_audio.seconds() < 5.0 {
         bail!(
             "the voice recording is only {:.1} s; record at least 5 s",
             voice_audio.seconds()
+        );
+    }
+    if noise_audio.rate != voice_audio.rate {
+        eprintln!(
+            "warning: the noise ({} Hz) and voice ({} Hz) recordings have different sample \
+             rates; were they recorded on the same device?",
+            noise_audio.rate, voice_audio.rate
         );
     }
     let noise = analysis::analyse_noise(&noise_audio)?;
