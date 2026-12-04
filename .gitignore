@@ -1,0 +1,5 @@
+target/
+*.wav
+!autotune/tests/fixtures/*.wav
+autotune.toml
+calibration/
