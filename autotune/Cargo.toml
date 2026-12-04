@@ -9,6 +9,7 @@ description = "Records a short voice sample and suggests GoXLR mic settings (gat
 # Built on the public GoXLR Utility crates, pinned to a release tag.
 goxlr-ipc = { git = "https://github.com/GoXLR-on-Linux/goxlr-utility", tag = "v1.2.4" }
 goxlr-types = { git = "https://github.com/GoXLR-on-Linux/goxlr-utility", tag = "v1.2.4", features = ["serde"] }
+goxlr-profile-loader = { git = "https://github.com/GoXLR-on-Linux/goxlr-utility", tag = "v1.2.4" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

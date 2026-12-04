@@ -3,8 +3,8 @@
 //! Every value is clamped to the range the GoXLR Utility accepts, so a suggestion can never
 //! be rejected by (or do anything unexpected to) the device.
 
-use crate::analysis::{NoiseProfile, VoiceProfile};
-use crate::config::{Config, Model};
+use crate::analysis::{NoiseProfile, TypingProfile, VoiceProfile};
+use crate::config::{Config, Model, Tone};
 use serde::{Deserialize, Serialize};
 
 pub const FULL_EQ_BANDS: [f32; 10] = [
@@ -12,6 +12,8 @@ pub const FULL_EQ_BANDS: [f32; 10] = [
 ];
 /// A band must be this far above the background noise to count as voice (dB).
 const NOISE_MARGIN_DB: f32 = 10.0;
+/// The band holding the voice's pitch is never cut more than this (dB), to keep its body.
+const MAX_BODY_CUT_DB: f32 = 3.0;
 
 pub const MINI_EQ_BANDS: [f32; 6] = [90.0, 250.0, 500.0, 1000.0, 3000.0, 8000.0];
 
@@ -105,23 +107,138 @@ pub fn target_at(curve: &[[f32; 2]], hz: f32) -> f32 {
     last[1]
 }
 
-pub fn suggest(noise: &NoiseProfile, voice: &VoiceProfile, config: &Config) -> Suggestion {
+/// The band in `bands` closest to `freq` on a log-frequency scale. Works for the Mini too,
+/// whose bands are not an octave apart and leave gaps (e.g. 127–177 Hz).
+fn nearest_band(bands: &[f32], freq: f32) -> f32 {
+    bands
+        .iter()
+        .copied()
+        .min_by(|a, b| (a / freq).ln().abs().total_cmp(&(b / freq).ln().abs()))
+        .unwrap_or(freq)
+}
+
+/// Estimated change in overall voice level (dB) caused by applying `gains` to the voice.
+pub fn eq_level_change(voice: &VoiceProfile, eq: &[EqBand]) -> f32 {
+    let (mut before, mut after) = (0.0f64, 0.0f64);
+    for band in eq {
+        if let Some(level) = voice.spectrum.octave_db(band.freq_hz) {
+            let power = 10f64.powf(level as f64 / 10.0);
+            before += power;
+            after += power * 10f64.powf(band.gain_db as f64 / 10.0);
+        }
+    }
+    if before <= 0.0 {
+        return 0.0;
+    }
+    (10.0 * (after / before).log10()) as f32
+}
+
+pub fn suggest(
+    noise: &NoiseProfile,
+    voice: &VoiceProfile,
+    typing: Option<&TypingProfile>,
+    config: &Config,
+) -> Suggestion {
     let mut notes = Vec::new();
 
+    // --- EQ -------------------------------------------------------------------------------
+    // Worked out first, because the compressor's makeup gain has to make up for EQ cuts.
+    let bands: &[f32] = match config.model {
+        Model::Full => &FULL_EQ_BANDS,
+        Model::Mini => &MINI_EQ_BANDS,
+    };
+    let target = config.eq.target();
+    let natural = config.eq.tone == Tone::Natural && config.eq.target_curve.is_none();
+    let pitch = voice.pitch_hz.unwrap_or(100.0);
+    let reference = voice.spectrum.octave_db(1000.0);
+    let eq: Vec<EqBand> = bands
+        .iter()
+        .map(|&hz| {
+            let gain = match (voice.spectrum.octave_db(hz), reference) {
+                (Some(level), Some(reference)) => {
+                    // The whole band sits below the voice's pitch: only rumble lives here.
+                    let below_voice = hz * std::f32::consts::SQRT_2 < pitch * 0.9;
+                    // The band holding the pitch or its first overtone gives the voice its body.
+                    let body =
+                        hz == nearest_band(bands, pitch) || hz == nearest_band(bands, pitch * 2.0);
+                    // The voice is barely above the background here: boosting adds hiss.
+                    let mostly_noise = noise
+                        .spectrum
+                        .octave_db(hz)
+                        .is_some_and(|n| level < n + NOISE_MARGIN_DB);
+
+                    let mut gain = if natural {
+                        if below_voice { -6.0 } else { 0.0 }
+                    } else {
+                        (target_at(&target, hz) - (level - reference)) * config.eq.strength
+                    };
+                    if below_voice || mostly_noise {
+                        gain = gain.min(0.0);
+                    }
+                    if body {
+                        gain = gain.max(-MAX_BODY_CUT_DB);
+                    }
+                    gain.clamp(-config.eq.max_cut_db, config.eq.max_boost_db)
+                }
+                _ => 0.0,
+            };
+            EqBand {
+                freq_hz: hz,
+                gain_db: clamp_i8(gain, -9, 9),
+            }
+        })
+        .collect();
+    let eq_change = eq_level_change(voice, &eq);
+
     // --- Gate -----------------------------------------------------------------------------
-    // Open just above the louder background moments, but stay under quiet speech.
-    let gap = voice.p10_db - noise.p90_db;
-    let mut threshold = noise.p90_db + config.gate.margin_db;
-    if gap < config.gate.min_speech_gap_db {
-        threshold = noise.p90_db + gap / 2.0;
-        notes.push(format!(
-            "Background noise is only {gap:.0} dB below your quiet speech. The gate may cut off \
-             soft words; try reducing noise (fans, PC position) or moving closer to the mic."
-        ));
-    } else {
-        threshold = threshold.min(voice.p10_db - 3.0);
+    // Open above the background and (if measured) the keyboard, but stay under quiet speech.
+    let keyboard = typing.filter(|t| t.audible(noise));
+    let mut lower = noise.p90_db + config.gate.margin_db;
+    if let Some(t) = keyboard {
+        lower = lower.max(t.click_db + 3.0);
     }
-    let attenuation = ((noise.p90_db + 75.0) * 3.0).clamp(30.0, 100.0);
+    // Never above quiet speech: a gate that cuts words is worse than one that lets noise through.
+    let upper = voice.p10_db - 3.0;
+    let threshold = if lower <= upper {
+        lower
+    } else {
+        let loudest_unwanted = keyboard.map_or(noise.p90_db, |t| t.click_db.max(noise.p90_db));
+        ((loudest_unwanted + voice.p10_db) / 2.0).min(upper)
+    };
+    if let Some(t) = keyboard.filter(|t| t.click_db + 3.0 > upper) {
+        let gap = voice.p10_db - t.click_db;
+        let how_close = if gap <= 0.0 {
+            format!(
+                "as loud as or louder than your quiet speech ({:+.0} dB)",
+                -gap
+            )
+        } else {
+            format!("only {gap:.0} dB below your quiet speech")
+        };
+        notes.push(format!(
+            "Your keyboard clicks reach {:.0} dBFS, {how_close}, so the gate can't fully hide \
+             them without cutting soft words. Move the keyboard further from the mic, point the \
+             mic away from it, or use a desk mat or quieter switches.",
+            t.click_db
+        ));
+    }
+    let gap = voice.p10_db - noise.p90_db;
+    if gap < config.gate.min_speech_gap_db {
+        notes.push(format!(
+            "Background noise is only {gap:.0} dB below your quiet speech. The gate can't remove \
+             it without cutting soft words; try reducing noise (fans, PC position) or moving \
+             closer to the mic."
+        ));
+    }
+    let mut attenuation = ((noise.p90_db + 75.0) * 3.0).clamp(50.0, 100.0);
+    if keyboard.is_some() {
+        attenuation = attenuation.max(90.0);
+        notes.push(
+            "Keyboard noise was detected: the gate is set to hide it while you're silent. \
+             Clicks while you are talking will still come through."
+                .into(),
+        );
+    }
     let gate = Gate {
         enabled: true,
         threshold_db: clamp_i8(threshold, -59, 0),
@@ -131,7 +248,7 @@ pub fn suggest(noise: &NoiseProfile, voice: &VoiceProfile, config: &Config) -> S
     };
     if noise.p90_db < -80.0 {
         notes.push(
-            "The background measured as near-silent. If the official app's noise gate was on while \
+            "The background measured as near-silent. If the GoXLR's noise gate was on while \
              recording, turn it off and record again for an accurate result."
                 .into(),
         );
@@ -148,8 +265,11 @@ pub fn suggest(noise: &NoiseProfile, voice: &VoiceProfile, config: &Config) -> S
     };
     let comp_threshold = voice.p50_db.clamp(-40.0, 0.0);
     let loud_after = comp_threshold + (voice.p95_db - comp_threshold).max(0.0) / ratio;
+    // Bring typical speech to the target, without pushing loud speech past the ceiling,
+    // and give back whatever level the EQ cuts took away.
     let makeup = (config.compressor.target_level_db - voice.p50_db)
-        .min(config.compressor.peak_ceiling_db - loud_after);
+        .min(config.compressor.peak_ceiling_db - loud_after)
+        - eq_change;
     let compressor = Compressor {
         threshold_db: clamp_i8(comp_threshold, -40, 0),
         ratio: COMP_RATIOS[nearest_index(&COMP_RATIOS, ratio)],
@@ -157,52 +277,24 @@ pub fn suggest(noise: &NoiseProfile, voice: &VoiceProfile, config: &Config) -> S
         release_ms: COMP_RELEASE_MS[nearest_index(&COMP_RELEASE_MS, 100.0)],
         makeup_db: clamp_i8(makeup, -6, 24),
     };
-    if voice.p50_db < -40.0 {
+    if voice.p50_db < -30.0 {
+        let raise = (-24.0 - voice.p50_db).round();
         notes.push(format!(
-            "Your voice is quiet ({:.0} dBFS typical). Raise the mic gain on the GoXLR rather \
-             than relying on makeup gain, then run the calibration again.",
+            "Your voice reaches the GoXLR quietly ({:.0} dBFS typical). Raise the mic gain by \
+             about {raise:.0} dB (Mic page), then run the calibration again. More gain at the \
+             mic means less makeup gain is needed, so you stay loud with less background noise.",
             voice.p50_db
+        ));
+    }
+    if makeup > 24.0 {
+        notes.push(format!(
+            "Reaching the target loudness would need {makeup:.0} dB of makeup gain, but the \
+             GoXLR allows 24 dB. You may still sound quiet until the mic gain is raised."
         ));
     }
     if voice.p95_db > -3.0 {
         notes.push("Your loudest speech is close to clipping. Lower the mic gain a little.".into());
     }
-
-    // --- EQ -------------------------------------------------------------------------------
-    let bands: &[f32] = match config.model {
-        Model::Full => &FULL_EQ_BANDS,
-        Model::Mini => &MINI_EQ_BANDS,
-    };
-    let reference = voice.spectrum.octave_db(1000.0);
-    let eq = bands
-        .iter()
-        .map(|&hz| {
-            let gain = match (voice.spectrum.octave_db(hz), reference) {
-                (Some(level), Some(reference)) => {
-                    let measured = level - reference;
-                    let mut gain =
-                        (target_at(&config.eq.target_curve, hz) - measured) * config.eq.strength;
-                    // Never boost below the voice: that only adds rumble and noise.
-                    let below_voice = voice.pitch_hz.map(|p| hz < p * 0.8).unwrap_or(hz < 80.0);
-                    // Never boost a band where the voice is barely above the background:
-                    // that would mostly turn up hiss.
-                    let mostly_noise = noise
-                        .spectrum
-                        .octave_db(hz)
-                        .is_some_and(|n| level < n + NOISE_MARGIN_DB);
-                    if below_voice || mostly_noise {
-                        gain = gain.min(0.0);
-                    }
-                    gain.clamp(-config.eq.max_cut_db, config.eq.max_boost_db)
-                }
-                _ => 0.0,
-            };
-            EqBand {
-                freq_hz: hz,
-                gain_db: clamp_i8(gain, -9, 9),
-            }
-        })
-        .collect();
 
     // --- De-esser -------------------------------------------------------------------------
     // Only trust the sibilance measure when both bands clearly contain voice, not background.
@@ -218,7 +310,7 @@ pub fn suggest(noise: &NoiseProfile, voice: &VoiceProfile, config: &Config) -> S
         .sibilance_db
         .filter(|_| voice_in_band(1000.0, 4000.0) && voice_in_band(5000.0, 9000.0));
     let deesser_percent = match sibilance {
-        Some(s) => ((s + 25.0) * 3.0 * config.deesser.sensitivity)
+        Some(s) => ((s + 15.0) * 2.5 * config.deesser.sensitivity)
             .clamp(0.0, config.deesser.max_percent as f32)
             .round() as u8,
         None if voice.sibilance_db.is_some() => {
@@ -260,7 +352,12 @@ pub fn suggest(noise: &NoiseProfile, voice: &VoiceProfile, config: &Config) -> S
 
 impl Suggestion {
     /// Human-readable table, in the same terms the official app and the GoXLR Utility use.
-    pub fn report(&self, noise: &NoiseProfile, voice: &VoiceProfile) -> String {
+    pub fn report(
+        &self,
+        noise: &NoiseProfile,
+        voice: &VoiceProfile,
+        typing: Option<&TypingProfile>,
+    ) -> String {
         let mut out = String::new();
         out.push_str("Measurements\n");
         out.push_str(&format!(
@@ -282,8 +379,23 @@ impl Suggestion {
                 "  Sibilance        : {s:.1} dB (5–9 kHz vs 1–4 kHz)\n"
             ));
         }
+        if let Some(t) = typing {
+            let heard = if t.audible(noise) {
+                "audible"
+            } else {
+                "not audible"
+            };
+            out.push_str(&format!(
+                "  Keyboard         : clicks up to {:.1} dBFS ({heard} over the background)\n",
+                t.click_db
+            ));
+        }
+        out.push_str(&format!(
+            "  EQ level change  : {:+.1} dB (already made up by the compressor's makeup gain)\n",
+            eq_level_change(voice, &self.eq)
+        ));
 
-        out.push_str("\nSuggested settings (enter these in the Mic section of your GoXLR app)\n");
+        out.push_str("\nSuggested settings (export them with `export-profile`, or enter them in the Mic page)\n");
         out.push_str(&format!(
             "  Noise gate : ON, threshold {} dB, attenuation {}%, attack {} ms, release {} ms\n",
             self.gate.threshold_db,
@@ -363,8 +475,8 @@ mod tests {
         let config = Config::default();
         let (n1, v1) = profiles(-70.0, -20.0);
         let (n2, v2) = profiles(-50.0, -20.0);
-        let quiet = suggest(&n1, &v1, &config);
-        let noisy = suggest(&n2, &v2, &config);
+        let quiet = suggest(&n1, &v1, None, &config);
+        let noisy = suggest(&n2, &v2, None, &config);
         assert_in_range(&quiet);
         assert_in_range(&noisy);
         assert!(noisy.gate.threshold_db > quiet.gate.threshold_db);
@@ -378,9 +490,9 @@ mod tests {
     fn mini_gets_six_bands_full_gets_ten() {
         let (n, v) = profiles(-65.0, -20.0);
         let mut config = Config::default();
-        assert_eq!(suggest(&n, &v, &config).eq.len(), 10);
+        assert_eq!(suggest(&n, &v, None, &config).eq.len(), 10);
         config.model = Model::Mini;
-        assert_eq!(suggest(&n, &v, &config).eq.len(), 6);
+        assert_eq!(suggest(&n, &v, None, &config).eq.len(), 6);
     }
 
     #[test]
@@ -407,7 +519,7 @@ mod tests {
             sibilance_db: Some(40.0),
             spectrum,
         };
-        let s = suggest(&noise, &voice, &config);
+        let s = suggest(&noise, &voice, None, &config);
         assert_in_range(&s);
         assert!(s.notes.iter().any(|n| n.contains("hum")));
     }
@@ -415,7 +527,7 @@ mod tests {
     #[test]
     fn no_boost_below_the_voice() {
         let (n, v) = profiles(-65.0, -20.0);
-        let s = suggest(&n, &v, &Config::default());
+        let s = suggest(&n, &v, None, &Config::default());
         for band in s.eq.iter().filter(|b| b.freq_hz < 90.0) {
             assert!(band.gain_db <= 0, "{band:?}");
         }
@@ -455,11 +567,188 @@ mod noise_band_tests {
             &n,
         )
         .unwrap();
-        let s = suggest(&n, &v, &Config::default());
+        let s = suggest(&n, &v, None, &Config::default());
         for band in s.eq.iter().filter(|b| b.freq_hz >= 4000.0) {
             assert!(band.gain_db <= 0, "{band:?}");
         }
         // And the de-esser isn't triggered by background hiss.
         assert_eq!(s.deesser_percent, 0);
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use crate::analysis::tests::*;
+    use crate::analysis::{analyse_noise, analyse_typing, analyse_voice};
+    use crate::audio::Audio;
+
+    fn setup(pitch: f32) -> (NoiseProfile, VoiceProfile, Vec<f32>) {
+        let rate = 48_000;
+        let bg = noise(rate, 10.0, -65.0, 21);
+        let n = analyse_noise(&Audio {
+            samples: bg[..rate as usize * 3].to_vec(),
+            rate,
+        })
+        .unwrap();
+        let v = analyse_voice(
+            &Audio {
+                samples: mix(&speechlike(rate, 10.0, pitch, -25.0), &bg),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        (n, v, bg)
+    }
+
+    #[test]
+    fn band_with_the_voice_pitch_keeps_its_body() {
+        let (n, v, _) = setup(109.0);
+        let s = suggest(&n, &v, None, &Config::default());
+        let band = |hz: f32| s.eq.iter().find(|b| b.freq_hz == hz).unwrap().gain_db;
+        assert!(band(125.0) >= -3, "125 Hz cut {}", band(125.0));
+        assert!(band(250.0) >= -3, "250 Hz cut {}", band(250.0));
+    }
+
+    #[test]
+    fn makeup_gain_gives_back_eq_cuts() {
+        let (n, v, _) = setup(120.0);
+        let mut config = Config::default();
+        config.eq.strength = 0.0;
+        let flat = suggest(&n, &v, None, &config);
+        config.eq.strength = 1.0;
+        let shaped = suggest(&n, &v, None, &config);
+        let change = eq_level_change(&v, &shaped.eq);
+        assert!(change < 0.0, "expected the EQ to cut overall, got {change}");
+        assert!(shaped.compressor.makeup_db > flat.compressor.makeup_db);
+    }
+
+    #[test]
+    fn keyboard_raises_gate_and_attenuation() {
+        let rate = 48_000;
+        let (n, v, bg) = setup(120.0);
+        let t = analyse_typing(
+            &Audio {
+                samples: typing(rate, 5.0, -45.0, &bg),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        let without = suggest(&n, &v, None, &Config::default());
+        let with = suggest(&n, &v, Some(&t), &Config::default());
+        assert!(with.gate.threshold_db > without.gate.threshold_db);
+        assert!(with.gate.threshold_db as f32 > t.click_db);
+        assert!(with.gate.attenuation_percent >= 90);
+        assert!(with.notes.iter().any(|n| n.contains("Keyboard")));
+    }
+
+    #[test]
+    fn natural_tone_only_cuts_rumble() {
+        let (n, v, _) = setup(150.0);
+        let mut config = Config::default();
+        config.eq.tone = Tone::Natural;
+        let s = suggest(&n, &v, None, &config);
+        for b in &s.eq {
+            if b.freq_hz < 100.0 {
+                assert!(b.gain_db < 0, "{b:?}");
+            } else {
+                assert_eq!(b.gain_db, 0, "{b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_voice_gets_a_gain_tip() {
+        let (n, v, _) = setup(120.0);
+        let s = suggest(&n, &v, None, &Config::default());
+        assert!(v.p50_db < -30.0);
+        assert!(s.notes.iter().any(|n| n.contains("Raise the mic gain")));
+    }
+}
+
+#[cfg(test)]
+mod agent_v2_findings {
+    use super::*;
+    use crate::analysis::tests::*;
+    use crate::analysis::{analyse_noise, analyse_typing, analyse_voice};
+    use crate::audio::Audio;
+
+    fn setup(pitch: f32, voice_db: f32) -> (NoiseProfile, VoiceProfile, Vec<f32>) {
+        let rate = 48_000;
+        let bg = noise(rate, 10.0, -65.0, 31);
+        let n = analyse_noise(&Audio {
+            samples: bg[..rate as usize * 3].to_vec(),
+            rate,
+        })
+        .unwrap();
+        let v = analyse_voice(
+            &Audio {
+                samples: mix(&speechlike(rate, 10.0, pitch, voice_db), &bg),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        (n, v, bg)
+    }
+
+    #[test]
+    fn gate_never_above_quiet_speech_even_with_very_loud_keyboard() {
+        let rate = 48_000;
+        let (n, v, bg) = setup(120.0, -25.0);
+        let t = analyse_typing(
+            &Audio {
+                samples: typing(rate, 5.0, -10.0, &bg),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        assert!(
+            t.click_db > v.p10_db,
+            "clicks should be louder than quiet speech"
+        );
+        let s = suggest(&n, &v, Some(&t), &Config::default());
+        assert!((s.gate.threshold_db as f32) <= v.p10_db - 3.0 + 0.5);
+        let note = s
+            .notes
+            .iter()
+            .find(|n| n.contains("keyboard clicks"))
+            .unwrap();
+        assert!(note.contains("as loud as or louder"), "{note}");
+    }
+
+    #[test]
+    fn mini_protects_the_band_nearest_the_voice_pitch() {
+        // 130 Hz falls in the gap between the Mini's 90 Hz and 250 Hz bands.
+        let (n, v, _) = setup(130.0, -25.0);
+        let config = Config {
+            model: Model::Mini,
+            ..Config::default()
+        };
+        let s = suggest(&n, &v, None, &config);
+        let band = |hz: f32| s.eq.iter().find(|b| b.freq_hz == hz).unwrap().gain_db;
+        assert!(band(90.0) >= -3, "90 Hz cut {}", band(90.0));
+        assert!(band(250.0) >= -3, "250 Hz cut {}", band(250.0));
+    }
+
+    #[test]
+    fn close_background_noise_uses_min_speech_gap() {
+        let (n, v, _) = setup(120.0, -25.0);
+        let config = Config {
+            gate: crate::config::GateConfig {
+                margin_db: 6.0,
+                min_speech_gap_db: 30.0,
+            },
+            ..Config::default()
+        };
+        let s = suggest(&n, &v, None, &config);
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.contains("Background noise is only"))
+        );
     }
 }

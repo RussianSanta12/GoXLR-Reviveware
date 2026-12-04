@@ -257,14 +257,34 @@ fn detect_pitch(audio: &Audio, active: &[bool], frame_len: usize) -> Option<f32>
         if energy <= 1e-9 {
             continue;
         }
-        let mut best = (0usize, 0.0f32);
-        for lag in min_lag..=max_lag {
+        let corr_at = |lag: usize| {
             let corr: f32 = (0..window).map(|n| x[n] * x[n + lag]).sum();
             let lagged: f32 = x[lag..lag + window].iter().map(|s| s * s).sum();
-            let r = corr / (energy * lagged).sqrt().max(1e-9);
-            if r > best.1 {
-                best = (lag, r);
+            corr / (energy * lagged).sqrt().max(1e-9)
+        };
+        let mut corrs = vec![0.0f32; max_lag + 1];
+        let mut best = (0usize, 0.0f32);
+        for (lag, c) in corrs.iter_mut().enumerate().skip(min_lag) {
+            *c = corr_at(lag);
+            if *c > best.1 {
+                best = (lag, *c);
             }
+        }
+        // A periodic signal also correlates at twice its period, which reads as an octave too
+        // low. Prefer the shortest period that correlates almost as well as the best one.
+        let mut divisor = 4;
+        while divisor >= 2 {
+            let lag = best.0 / divisor;
+            if lag >= min_lag {
+                let local = (lag.saturating_sub(1).max(min_lag)..=(lag + 1).min(max_lag))
+                    .max_by(|&a, &b| corrs[a].total_cmp(&corrs[b]))
+                    .unwrap_or(lag);
+                if corrs[local] > 0.9 * best.1 {
+                    best = (local, corrs[local]);
+                    break;
+                }
+            }
+            divisor -= 1;
         }
         if best.1 > 0.6 {
             pitches.push(rate / best.0 as f32);
@@ -277,6 +297,34 @@ fn detect_pitch(audio: &Audio, active: &[bool], frame_len: usize) -> Option<f32>
         return None;
     }
     Some(percentile(&pitches, 50.0))
+}
+
+/// Keyboard noise heard by the mic while typing without speaking.
+#[derive(Debug, Clone, Serialize)]
+pub struct TypingProfile {
+    /// Level of the louder key clicks (98th percentile of 20 ms frames, dBFS).
+    pub click_db: f32,
+    /// Share of the typing recording where clicks rose clearly above the background (0–1).
+    pub click_fraction: f32,
+}
+
+impl TypingProfile {
+    /// Whether the keyboard was clearly audible above the background noise.
+    pub fn audible(&self, noise: &NoiseProfile) -> bool {
+        self.click_db > noise.p90_db + 6.0 && self.click_fraction > 0.01
+    }
+}
+
+pub fn analyse_typing(audio: &Audio, noise: &NoiseProfile) -> Result<TypingProfile> {
+    let levels = frame_levels(audio);
+    if levels.len() < 50 {
+        bail!("typing recording is too short (need at least 1 second)");
+    }
+    let above = levels.iter().filter(|&&l| l > noise.p90_db + 6.0).count();
+    Ok(TypingProfile {
+        click_db: percentile(&levels, 98.0),
+        click_fraction: above as f32 / levels.len() as f32,
+    })
 }
 
 #[cfg(test)]
@@ -373,6 +421,55 @@ pub mod tests {
         assert!((pitch - 140.0).abs() < 8.0, "{pitch}");
     }
 
+    /// Short loud clicks every 150 ms, like typing.
+    pub fn typing(rate: u32, seconds: f32, click_db: f32, bg: &[f32]) -> Vec<f32> {
+        let amp = 10f32.powf(click_db / 20.0) * 2.0;
+        let period = (rate as f32 * 0.15) as usize;
+        let click = (rate as f32 * 0.008) as usize;
+        let clicks = noise(rate, seconds, 0.0, 11);
+        (0..(rate as f32 * seconds) as usize)
+            .map(|i| {
+                bg[i % bg.len()]
+                    + if i % period < click {
+                        clicks[i] * amp
+                    } else {
+                        0.0
+                    }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typing_clicks_are_measured() {
+        let rate = 48_000;
+        let bg = noise(rate, 3.0, -65.0, 12);
+        let n = analyse_noise(&Audio {
+            samples: bg.clone(),
+            rate,
+        })
+        .unwrap();
+        let t = analyse_typing(
+            &Audio {
+                samples: typing(rate, 5.0, -35.0, &bg),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        assert!(t.audible(&n));
+        assert!(t.click_db > -45.0 && t.click_db < -25.0, "{}", t.click_db);
+
+        let quiet = analyse_typing(
+            &Audio {
+                samples: bg.repeat(2),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        assert!(!quiet.audible(&n));
+    }
+
     #[test]
     fn silence_is_rejected_as_voice() {
         let rate = 48_000;
@@ -383,5 +480,37 @@ pub mod tests {
         })
         .unwrap();
         assert!(analyse_voice(&Audio { samples: bg, rate }, &noise_profile).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pitch_tests {
+    use super::tests::*;
+    use super::*;
+
+    #[test]
+    fn higher_voices_are_not_read_an_octave_low() {
+        let rate = 48_000;
+        for pitch in [110.0f32, 165.0, 220.0] {
+            let bg = noise(rate, 6.0, -70.0, 41);
+            let n = analyse_noise(&Audio {
+                samples: bg[..rate as usize * 2].to_vec(),
+                rate,
+            })
+            .unwrap();
+            let v = analyse_voice(
+                &Audio {
+                    samples: mix(&speechlike(rate, 6.0, pitch, -20.0), &bg),
+                    rate,
+                },
+                &n,
+            )
+            .unwrap();
+            let found = v.pitch_hz.unwrap();
+            assert!(
+                (found - pitch).abs() < pitch * 0.06,
+                "{pitch} Hz read as {found} Hz"
+            );
+        }
     }
 }
