@@ -279,6 +279,34 @@ fn detect_pitch(audio: &Audio, active: &[bool], frame_len: usize) -> Option<f32>
     Some(percentile(&pitches, 50.0))
 }
 
+/// Keyboard noise heard by the mic while typing without speaking.
+#[derive(Debug, Clone, Serialize)]
+pub struct TypingProfile {
+    /// Level of the louder key clicks (98th percentile of 20 ms frames, dBFS).
+    pub click_db: f32,
+    /// Share of the typing recording where clicks rose clearly above the background (0–1).
+    pub click_fraction: f32,
+}
+
+impl TypingProfile {
+    /// Whether the keyboard was clearly audible above the background noise.
+    pub fn audible(&self, noise: &NoiseProfile) -> bool {
+        self.click_db > noise.p90_db + 6.0 && self.click_fraction > 0.01
+    }
+}
+
+pub fn analyse_typing(audio: &Audio, noise: &NoiseProfile) -> Result<TypingProfile> {
+    let levels = frame_levels(audio);
+    if levels.len() < 50 {
+        bail!("typing recording is too short (need at least 1 second)");
+    }
+    let above = levels.iter().filter(|&&l| l > noise.p90_db + 6.0).count();
+    Ok(TypingProfile {
+        click_db: percentile(&levels, 98.0),
+        click_fraction: above as f32 / levels.len() as f32,
+    })
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -371,6 +399,55 @@ pub mod tests {
         );
         let pitch = profile.pitch_hz.expect("pitch should be found");
         assert!((pitch - 140.0).abs() < 8.0, "{pitch}");
+    }
+
+    /// Short loud clicks every 150 ms, like typing.
+    pub fn typing(rate: u32, seconds: f32, click_db: f32, bg: &[f32]) -> Vec<f32> {
+        let amp = 10f32.powf(click_db / 20.0) * 2.0;
+        let period = (rate as f32 * 0.15) as usize;
+        let click = (rate as f32 * 0.008) as usize;
+        let clicks = noise(rate, seconds, 0.0, 11);
+        (0..(rate as f32 * seconds) as usize)
+            .map(|i| {
+                bg[i % bg.len()]
+                    + if i % period < click {
+                        clicks[i] * amp
+                    } else {
+                        0.0
+                    }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typing_clicks_are_measured() {
+        let rate = 48_000;
+        let bg = noise(rate, 3.0, -65.0, 12);
+        let n = analyse_noise(&Audio {
+            samples: bg.clone(),
+            rate,
+        })
+        .unwrap();
+        let t = analyse_typing(
+            &Audio {
+                samples: typing(rate, 5.0, -35.0, &bg),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        assert!(t.audible(&n));
+        assert!(t.click_db > -45.0 && t.click_db < -25.0, "{}", t.click_db);
+
+        let quiet = analyse_typing(
+            &Audio {
+                samples: bg.repeat(2),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        assert!(!quiet.audible(&n));
     }
 
     #[test]

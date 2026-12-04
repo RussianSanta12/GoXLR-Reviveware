@@ -6,8 +6,9 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Mono audio at a given sample rate.
 #[derive(Debug, Clone)]
@@ -91,31 +92,45 @@ pub fn list_input_devices() -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Record `seconds` of audio from the first input device whose name contains `device_filter`
-/// (case-insensitive), or from the default input device when no filter is given.
-pub fn record(device_filter: Option<&str>, seconds: f32) -> Result<Audio> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+/// The recording device to use: the first whose name contains `device_filter`
+/// (case-insensitive); with no filter, a GoXLR "Chat Mic" if present, else the system default.
+pub fn find_device(device_filter: Option<&str>) -> Result<(cpal::Device, String)> {
+    use cpal::traits::{DeviceTrait, HostTrait};
 
     let host = cpal::default_host();
-    let device = match device_filter {
-        None => host
-            .default_input_device()
-            .ok_or_else(|| anyhow!("no default recording device found"))?,
-        Some(filter) => {
-            let wanted = filter.to_lowercase();
-            host.input_devices()?
-                .find(|d| {
-                    d.name()
-                        .map(|n| n.to_lowercase().contains(&wanted))
-                        .unwrap_or(false)
-                })
-                .ok_or_else(|| {
-                    anyhow!(
-                        "no recording device matching \"{filter}\" (run `goxlr-autotune devices`)"
-                    )
-                })?
-        }
+    let matching = |wanted: &str| -> Result<Option<cpal::Device>> {
+        let wanted = wanted.to_lowercase();
+        Ok(host.input_devices()?.find(|d| {
+            d.name()
+                .map(|n| n.to_lowercase().contains(&wanted))
+                .unwrap_or(false)
+        }))
     };
+    let device = match device_filter {
+        Some(filter) => matching(filter)?.ok_or_else(|| {
+            anyhow!("no recording device matching \"{filter}\" (run `goxlr-autotune devices`)")
+        })?,
+        None => match matching("chat mic")? {
+            Some(device) => device,
+            None => host
+                .default_input_device()
+                .ok_or_else(|| anyhow!("no default recording device found"))?,
+        },
+    };
+    let name = device.name().unwrap_or_else(|_| "unknown device".into());
+    Ok((device, name))
+}
+
+/// Record from `device` for up to `max_seconds`. If `stop` is given, recording ends early
+/// once it is set and at least `min_seconds` have passed.
+pub fn record(
+    device: &cpal::Device,
+    min_seconds: f32,
+    max_seconds: f32,
+    stop: Option<&AtomicBool>,
+) -> Result<Audio> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let seconds = max_seconds;
 
     let supported = device.default_input_config()?;
     let rate = supported.sample_rate().0;
@@ -128,15 +143,23 @@ pub fn record(device_filter: Option<&str>, seconds: f32) -> Result<Audio> {
     )));
 
     let stream = match format {
-        cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, channels, buffer.clone())?,
-        cpal::SampleFormat::I16 => build_stream::<i16>(&device, &config, channels, buffer.clone())?,
-        cpal::SampleFormat::I32 => build_stream::<i32>(&device, &config, channels, buffer.clone())?,
-        cpal::SampleFormat::U16 => build_stream::<u16>(&device, &config, channels, buffer.clone())?,
+        cpal::SampleFormat::F32 => build_stream::<f32>(device, &config, channels, buffer.clone())?,
+        cpal::SampleFormat::I16 => build_stream::<i16>(device, &config, channels, buffer.clone())?,
+        cpal::SampleFormat::I32 => build_stream::<i32>(device, &config, channels, buffer.clone())?,
+        cpal::SampleFormat::U16 => build_stream::<u16>(device, &config, channels, buffer.clone())?,
         other => bail!("unsupported recording format {other:?}"),
     };
 
     stream.play()?;
-    std::thread::sleep(Duration::from_secs_f32(seconds));
+    let started = Instant::now();
+    loop {
+        let elapsed = started.elapsed().as_secs_f32();
+        let stopped = stop.is_some_and(|s| s.load(Ordering::Relaxed)) && elapsed >= min_seconds;
+        if elapsed >= max_seconds || stopped {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     drop(stream);
 
     let samples = std::mem::take(&mut *buffer.lock().unwrap());

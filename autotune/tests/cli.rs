@@ -69,9 +69,7 @@ fn analyse_then_dry_run_apply() {
             dir.join("none.toml").to_str().unwrap(),
             "analyse",
         ])
-        .args(["--noise", dir.join("noise.wav").to_str().unwrap()])
-        .args(["--voice", dir.join("voice.wav").to_str().unwrap()])
-        .args(["--out", out.to_str().unwrap()])
+        .args(["--dir", dir.to_str().unwrap()])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&result.stdout);
@@ -82,6 +80,58 @@ fn analyse_then_dry_run_apply() {
     );
     assert!(stdout.contains("Noise gate"));
     assert!(out.exists());
+
+    // export-profile writes a new profile into the given folder, and never overwrites.
+    let profiles = dir.join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/upstream-DEFAULT.goxlrMicProfile");
+    let export = |name: &str| {
+        bin()
+            .args([
+                "--config",
+                dir.join("none.toml").to_str().unwrap(),
+                "export-profile",
+            ])
+            .args(["--base", base.to_str().unwrap(), "--name", name])
+            .args(["--settings", out.to_str().unwrap()])
+            .args(["--dir", profiles.to_str().unwrap()])
+            .output()
+            .unwrap()
+    };
+    let first = export("Autotune");
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(profiles.join("Autotune.goxlrMicProfile").exists());
+    let second = export("Autotune");
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already exists"));
+
+    // compare runs on two recorded folders.
+    let result = bin()
+        .args([
+            "--config",
+            dir.join("none.toml").to_str().unwrap(),
+            "compare",
+        ])
+        .args([
+            "--before",
+            dir.to_str().unwrap(),
+            "--after",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(stdout.contains("Typical speech level"));
 
     // Without --yes, apply must only print and must not try to contact the daemon.
     let result = bin()
@@ -102,26 +152,39 @@ fn analyse_then_dry_run_apply() {
 fn bad_inputs_fail_cleanly() {
     let dir = temp_dir("bad");
     let rate = 48_000;
-    write_wav(&dir.join("noise.wav"), rate, &noise(rate, 3.0, 0.001));
-    write_wav(&dir.join("silent.wav"), rate, &noise(rate, 8.0, 0.001));
+    // A folder with no recordings, and one whose "voice" is only background noise.
+    let empty = dir.join("empty");
+    let silent = dir.join("silent");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(&silent).unwrap();
+    write_wav(&silent.join("noise.wav"), rate, &noise(rate, 3.0, 0.001));
+    write_wav(&silent.join("voice.wav"), rate, &noise(rate, 8.0, 0.001));
     std::fs::write(dir.join("bad.toml"), "voice_seconds = \"lots\"").unwrap();
 
     let cases: Vec<Vec<String>> = vec![
-        // Missing file.
         vec![
             "analyse".into(),
-            "--noise".into(),
-            dir.join("missing.wav").display().to_string(),
+            "--dir".into(),
+            empty.display().to_string(),
         ],
-        // No speech in the voice file.
         vec![
             "analyse".into(),
-            "--noise".into(),
-            dir.join("noise.wav").display().to_string(),
-            "--voice".into(),
-            dir.join("silent.wav").display().to_string(),
-            "--out".into(),
-            dir.join("s.json").display().to_string(),
+            "--dir".into(),
+            silent.display().to_string(),
+        ],
+        vec![
+            "export-profile".into(),
+            "--base".into(),
+            "no-such-profile".into(),
+            "--dir".into(),
+            dir.display().to_string(),
+        ],
+        vec![
+            "compare".into(),
+            "--before".into(),
+            empty.display().to_string(),
+            "--after".into(),
+            silent.display().to_string(),
         ],
     ];
     for args in cases {
