@@ -53,8 +53,10 @@ With `before-autotune` loaded exactly as you normally use it:
 - [ ] Step 3: type normally for 8 seconds **without talking** (into Notepad or anywhere).
 
 ## 4. Make the mic "raw" and calibrate
-On the Mic page: turn the **noise gate off**, the **compressor off** (or ratio 1:1), and set every **EQ** band to 0.
-Leave the mic **gain** alone.
+On the Mic page: turn the **noise gate off**, the **compressor off** (or ratio 1:1), set every **EQ** band to 0,
+and set the **de-esser** to 0. Turn the **effects (FX)** off too. Leave the mic **gain** alone.
+(The tool measures your voice as it really is; anything left on would skew the suggestion. For example, a
+de-esser left on makes your "s" sounds measure softer, so the suggested de-esser would be too low.)
 ```powershell
 & $t calibrate
 ```
