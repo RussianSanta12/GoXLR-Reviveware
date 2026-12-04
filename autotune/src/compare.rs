@@ -33,10 +33,18 @@ pub struct Summary {
 }
 
 pub fn summarise(dir: &Path, config: &Config) -> Result<Summary> {
-    let noise_audio = load_wav(&dir.join("noise.wav"))
-        .with_context(|| format!("{} needs a noise.wav (made by `record`)", dir.display()))?;
-    let voice_audio = load_wav(&dir.join("voice.wav"))
-        .with_context(|| format!("{} needs a voice.wav (made by `record`)", dir.display()))?;
+    let noise_audio = load_wav(&dir.join("noise.wav")).with_context(|| {
+        format!(
+            "could not load noise.wav in {} (made by `record`)",
+            dir.display()
+        )
+    })?;
+    let voice_audio = load_wav(&dir.join("voice.wav")).with_context(|| {
+        format!(
+            "could not load voice.wav in {} (made by `record`)",
+            dir.display()
+        )
+    })?;
     let noise = analyse_noise(&noise_audio)?;
     let voice = analyse_voice(&voice_audio, &noise)
         .with_context(|| format!("analysing {}", dir.join("voice.wav").display()))?;
@@ -204,9 +212,15 @@ pub fn report(before: &Summary, after: &Summary, config: &Config) -> String {
         ));
     }
     if let (Some(b), Some(a)) = (before.tone_distance_db, after.tone_distance_db) {
+        let (mark, verdict) = if a < b - 0.5 {
+            ("OK  ", "moved toward the target")
+        } else if a > b + 0.5 {
+            ("MISS", "moved away from the target")
+        } else {
+            ("SAME", "about the same distance from the target")
+        };
         out.push_str(&format!(
-            "  [{}] Tone moved toward the target ({b:.1} -> {a:.1} dB away)\n",
-            check(a <= b + 0.5)
+            "  [{mark}] Tone {verdict} ({b:.1} -> {a:.1} dB away)\n"
         ));
     }
     out

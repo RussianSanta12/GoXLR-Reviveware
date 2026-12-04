@@ -50,15 +50,17 @@ pub fn list_profiles(dir: &Path) -> Result<Vec<String>> {
 
 /// Turn a profile name or path into a path. A bare name is looked up in `dir`.
 pub fn resolve(name_or_path: &str, dir: Option<&Path>) -> Result<PathBuf> {
-    let as_path = PathBuf::from(name_or_path);
-    if as_path.is_file() {
-        return Ok(as_path);
-    }
+    // A bare name is looked up in the profile folder first, so a stray file with the same
+    // name in the current folder can't be picked by accident.
     if let Some(dir) = dir {
         let in_dir = dir.join(format!("{name_or_path}.{EXTENSION}"));
         if in_dir.is_file() {
             return Ok(in_dir);
         }
+    }
+    let as_path = PathBuf::from(name_or_path);
+    if as_path.is_file() {
+        return Ok(as_path);
     }
     bail!(
         "mic profile \"{name_or_path}\" not found (run `goxlr-autotune list-profiles` to see them)"
@@ -131,8 +133,21 @@ pub fn build(base: &Path, s: &Suggestion) -> Result<MicProfileSettings> {
 /// Write the suggestion as a new mic profile named `name` in `dir`. Never overwrites.
 /// Returns the path written.
 pub fn export(base: &Path, s: &Suggestion, dir: &Path, name: &str) -> Result<PathBuf> {
-    if name.trim().is_empty() || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
-        bail!("\"{name}\" can't be used as a profile name (avoid / \\ : * ? \" < > |)");
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "LPT1", "LPT2", "LPT3",
+    ];
+    if name.trim() != name
+        || name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.chars().any(|c| c.is_control())
+        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || reserved.contains(&name.to_uppercase().as_str())
+    {
+        bail!(
+            "\"{name}\" can't be used as a profile name (use letters, numbers, spaces and \
+             dashes; no / \\ : * ? \" < > |, and no leading or trailing dots or spaces)"
+        );
     }
     let out = dir.join(format!("{name}.{EXTENSION}"));
     if out.exists() {
@@ -151,7 +166,12 @@ pub fn export(base: &Path, s: &Suggestion, dir: &Path, name: &str) -> Result<Pat
 
     let mut file =
         File::create_new(&out).with_context(|| format!("could not create {}", out.display()))?;
-    std::io::Write::write_all(&mut file, &bytes)?;
+    if let Err(err) = std::io::Write::write_all(&mut file, &bytes).and_then(|_| file.sync_all()) {
+        // Don't leave a half-written profile where the GoXLR app would see it.
+        drop(file);
+        let _ = std::fs::remove_file(&out);
+        return Err(err).with_context(|| format!("could not write {}", out.display()));
+    }
     Ok(out)
 }
 

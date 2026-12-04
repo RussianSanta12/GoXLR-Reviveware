@@ -107,10 +107,14 @@ pub fn target_at(curve: &[[f32; 2]], hz: f32) -> f32 {
     last[1]
 }
 
-/// Whether the octave band centred on `hz` contains `freq`.
-fn band_contains(hz: f32, freq: f32) -> bool {
-    let half = std::f32::consts::SQRT_2;
-    freq >= hz / half && freq < hz * half
+/// The band in `bands` closest to `freq` on a log-frequency scale. Works for the Mini too,
+/// whose bands are not an octave apart and leave gaps (e.g. 127–177 Hz).
+fn nearest_band(bands: &[f32], freq: f32) -> f32 {
+    bands
+        .iter()
+        .copied()
+        .min_by(|a, b| (a / freq).ln().abs().total_cmp(&(b / freq).ln().abs()))
+        .unwrap_or(freq)
 }
 
 /// Estimated change in overall voice level (dB) caused by applying `gains` to the voice.
@@ -155,7 +159,8 @@ pub fn suggest(
                     // The whole band sits below the voice's pitch: only rumble lives here.
                     let below_voice = hz * std::f32::consts::SQRT_2 < pitch * 0.9;
                     // The band holding the pitch or its first overtone gives the voice its body.
-                    let body = band_contains(hz, pitch) || band_contains(hz, pitch * 2.0);
+                    let body =
+                        hz == nearest_band(bands, pitch) || hz == nearest_band(bands, pitch * 2.0);
                     // The voice is barely above the background here: boosting adds hiss.
                     let mostly_noise = noise
                         .spectrum
@@ -192,28 +197,39 @@ pub fn suggest(
     if let Some(t) = keyboard {
         lower = lower.max(t.click_db + 3.0);
     }
+    // Never above quiet speech: a gate that cuts words is worse than one that lets noise through.
     let upper = voice.p10_db - 3.0;
     let threshold = if lower <= upper {
         lower
     } else {
-        let gap = voice.p10_db - noise.p90_db;
-        match keyboard {
-            Some(t) if t.click_db + 3.0 > noise.p90_db + config.gate.margin_db => {
-                notes.push(format!(
-                    "Your keyboard clicks reach {:.0} dBFS, only {:.0} dB below your quiet speech, \
-                     so the gate can't fully separate them. Move the keyboard further from the \
-                     mic, point the mic away from it, or use a desk mat or quieter switches.",
-                    t.click_db,
-                    voice.p10_db - t.click_db
-                ));
-            }
-            _ => notes.push(format!(
-                "Background noise is only {gap:.0} dB below your quiet speech. The gate may cut \
-                 off soft words; try reducing noise (fans, PC position) or moving closer to the mic."
-            )),
-        }
-        (lower + upper) / 2.0
+        let loudest_unwanted = keyboard.map_or(noise.p90_db, |t| t.click_db.max(noise.p90_db));
+        ((loudest_unwanted + voice.p10_db) / 2.0).min(upper)
     };
+    if let Some(t) = keyboard.filter(|t| t.click_db + 3.0 > upper) {
+        let gap = voice.p10_db - t.click_db;
+        let how_close = if gap <= 0.0 {
+            format!(
+                "as loud as or louder than your quiet speech ({:+.0} dB)",
+                -gap
+            )
+        } else {
+            format!("only {gap:.0} dB below your quiet speech")
+        };
+        notes.push(format!(
+            "Your keyboard clicks reach {:.0} dBFS, {how_close}, so the gate can't fully hide \
+             them without cutting soft words. Move the keyboard further from the mic, point the \
+             mic away from it, or use a desk mat or quieter switches.",
+            t.click_db
+        ));
+    }
+    let gap = voice.p10_db - noise.p90_db;
+    if gap < config.gate.min_speech_gap_db {
+        notes.push(format!(
+            "Background noise is only {gap:.0} dB below your quiet speech. The gate can't remove \
+             it without cutting soft words; try reducing noise (fans, PC position) or moving \
+             closer to the mic."
+        ));
+    }
     let mut attenuation = ((noise.p90_db + 75.0) * 3.0).clamp(50.0, 100.0);
     if keyboard.is_some() {
         attenuation = attenuation.max(90.0);
@@ -649,5 +665,90 @@ mod v2_tests {
         let s = suggest(&n, &v, None, &Config::default());
         assert!(v.p50_db < -30.0);
         assert!(s.notes.iter().any(|n| n.contains("Raise the mic gain")));
+    }
+}
+
+#[cfg(test)]
+mod agent_v2_findings {
+    use super::*;
+    use crate::analysis::tests::*;
+    use crate::analysis::{analyse_noise, analyse_typing, analyse_voice};
+    use crate::audio::Audio;
+
+    fn setup(pitch: f32, voice_db: f32) -> (NoiseProfile, VoiceProfile, Vec<f32>) {
+        let rate = 48_000;
+        let bg = noise(rate, 10.0, -65.0, 31);
+        let n = analyse_noise(&Audio {
+            samples: bg[..rate as usize * 3].to_vec(),
+            rate,
+        })
+        .unwrap();
+        let v = analyse_voice(
+            &Audio {
+                samples: mix(&speechlike(rate, 10.0, pitch, voice_db), &bg),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        (n, v, bg)
+    }
+
+    #[test]
+    fn gate_never_above_quiet_speech_even_with_very_loud_keyboard() {
+        let rate = 48_000;
+        let (n, v, bg) = setup(120.0, -25.0);
+        let t = analyse_typing(
+            &Audio {
+                samples: typing(rate, 5.0, -10.0, &bg),
+                rate,
+            },
+            &n,
+        )
+        .unwrap();
+        assert!(
+            t.click_db > v.p10_db,
+            "clicks should be louder than quiet speech"
+        );
+        let s = suggest(&n, &v, Some(&t), &Config::default());
+        assert!((s.gate.threshold_db as f32) <= v.p10_db - 3.0 + 0.5);
+        let note = s
+            .notes
+            .iter()
+            .find(|n| n.contains("keyboard clicks"))
+            .unwrap();
+        assert!(note.contains("as loud as or louder"), "{note}");
+    }
+
+    #[test]
+    fn mini_protects_the_band_nearest_the_voice_pitch() {
+        // 130 Hz falls in the gap between the Mini's 90 Hz and 250 Hz bands.
+        let (n, v, _) = setup(130.0, -25.0);
+        let config = Config {
+            model: Model::Mini,
+            ..Config::default()
+        };
+        let s = suggest(&n, &v, None, &config);
+        let band = |hz: f32| s.eq.iter().find(|b| b.freq_hz == hz).unwrap().gain_db;
+        assert!(band(90.0) >= -3, "90 Hz cut {}", band(90.0));
+        assert!(band(250.0) >= -3, "250 Hz cut {}", band(250.0));
+    }
+
+    #[test]
+    fn close_background_noise_uses_min_speech_gap() {
+        let (n, v, _) = setup(120.0, -25.0);
+        let config = Config {
+            gate: crate::config::GateConfig {
+                margin_db: 6.0,
+                min_speech_gap_db: 30.0,
+            },
+            ..Config::default()
+        };
+        let s = suggest(&n, &v, None, &config);
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.contains("Background noise is only"))
+        );
     }
 }

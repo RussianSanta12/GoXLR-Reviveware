@@ -92,7 +92,7 @@ With **Autotune** loaded:
 ```powershell
 & $t compare
 ```
-- [ ] A table shows each measure before and after. Below it, each target is marked `[OK  ]` or `[MISS]`:
+- [ ] A table shows each measure before and after. Below it, each target is marked `[OK  ]`, `[MISS]`, or `[SAME]` (tone only):
       loudness, not quieter than before, no clipping, keyboard hidden while silent, tone closer to target.
 - [ ] Listen to `compare\before\voice.wav` and `compare\after\voice.wav` yourself. Do your ears agree with the table?
 - [ ] **Ask Claude to review:** say "the before/after recordings are ready". Claude can't *hear* audio, but

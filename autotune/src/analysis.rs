@@ -257,14 +257,34 @@ fn detect_pitch(audio: &Audio, active: &[bool], frame_len: usize) -> Option<f32>
         if energy <= 1e-9 {
             continue;
         }
-        let mut best = (0usize, 0.0f32);
-        for lag in min_lag..=max_lag {
+        let corr_at = |lag: usize| {
             let corr: f32 = (0..window).map(|n| x[n] * x[n + lag]).sum();
             let lagged: f32 = x[lag..lag + window].iter().map(|s| s * s).sum();
-            let r = corr / (energy * lagged).sqrt().max(1e-9);
-            if r > best.1 {
-                best = (lag, r);
+            corr / (energy * lagged).sqrt().max(1e-9)
+        };
+        let mut corrs = vec![0.0f32; max_lag + 1];
+        let mut best = (0usize, 0.0f32);
+        for (lag, c) in corrs.iter_mut().enumerate().skip(min_lag) {
+            *c = corr_at(lag);
+            if *c > best.1 {
+                best = (lag, *c);
             }
+        }
+        // A periodic signal also correlates at twice its period, which reads as an octave too
+        // low. Prefer the shortest period that correlates almost as well as the best one.
+        let mut divisor = 4;
+        while divisor >= 2 {
+            let lag = best.0 / divisor;
+            if lag >= min_lag {
+                let local = (lag.saturating_sub(1).max(min_lag)..=(lag + 1).min(max_lag))
+                    .max_by(|&a, &b| corrs[a].total_cmp(&corrs[b]))
+                    .unwrap_or(lag);
+                if corrs[local] > 0.9 * best.1 {
+                    best = (local, corrs[local]);
+                    break;
+                }
+            }
+            divisor -= 1;
         }
         if best.1 > 0.6 {
             pitches.push(rate / best.0 as f32);
@@ -460,5 +480,37 @@ pub mod tests {
         })
         .unwrap();
         assert!(analyse_voice(&Audio { samples: bg, rate }, &noise_profile).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pitch_tests {
+    use super::tests::*;
+    use super::*;
+
+    #[test]
+    fn higher_voices_are_not_read_an_octave_low() {
+        let rate = 48_000;
+        for pitch in [110.0f32, 165.0, 220.0] {
+            let bg = noise(rate, 6.0, -70.0, 41);
+            let n = analyse_noise(&Audio {
+                samples: bg[..rate as usize * 2].to_vec(),
+                rate,
+            })
+            .unwrap();
+            let v = analyse_voice(
+                &Audio {
+                    samples: mix(&speechlike(rate, 6.0, pitch, -20.0), &bg),
+                    rate,
+                },
+                &n,
+            )
+            .unwrap();
+            let found = v.pitch_hz.unwrap();
+            assert!(
+                (found - pitch).abs() < pitch * 0.06,
+                "{pitch} Hz read as {found} Hz"
+            );
+        }
     }
 }
